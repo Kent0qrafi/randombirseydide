@@ -17,7 +17,7 @@ from aiogram.enums import ChatMemberStatus
 import google.generativeai as genai
 from PIL import Image
 
-# .env faylından dəyişənləri yükləyirik (lokal test üçün)
+# .env faylından dəyişənləri yükləyirik
 load_dotenv()
 
 # ================= AYARLAR =================
@@ -53,12 +53,6 @@ PAST_QUIZ_TOPICS: deque[str] = deque(maxlen=25)
 
 # Yarışma xal cədvəli: (chat_id, thread_id) -> {user_id: {"name": str, "points": int, "solved_count": int, "total_time": float}}
 LEADERBOARD: dict[tuple[int, int | None], dict[int, dict]] = defaultdict(dict)
-
-# Ərəb və Çin (CJK) əlifbasını tapan Regex filtri
-FORBIDDEN_SCRIPTS_REGEX = re.compile(
-    r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF'
-    r'\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]'
-)
 
 # Linkləri tapan Regex
 LINK_REGEX = re.compile(
@@ -100,11 +94,6 @@ def sanitize_telegram_html(text: str) -> str:
 
     text = re.sub(r'<code>(.*?)</code>', escape_code_content, text, flags=re.DOTALL | re.IGNORECASE)
     return text.strip()
-
-def has_forbidden_script(text: str) -> bool:
-    if not text:
-        return False
-    return bool(FORBIDDEN_SCRIPTS_REGEX.search(text))
 
 def has_link(message: types.Message) -> bool:
     text = message.text or message.caption or ""
@@ -478,40 +467,32 @@ async def evaluate_student_python_code(question_text: str, student_code: str) ->
         "feedback": "⚠️ AI serverində müvəqqəti sıxlıq var. Zəhmət olmasa cavabınızı bir neçə saniyə sonra yenidən göndərin."
     }
 
-# ================= AI GUARD (SPAM / +18 / ƏRƏB-ÇİN) =================
+# ================= AI GUARD (YALNIZ PROFİL ŞƏKLİ VƏ LİNK/SPAM) =================
 
-async def analyze_user_with_ai(full_name: str, username: str, bio: str, photo_bytes: bytes | None) -> tuple[bool, str]:
-    prompt = f"""
-    Sən Telegram qrupu üçün təhlükəsizlik moderatorusan. Yeni qoşulan istifadəçini analiz et və onun spam, bot və ya +18 (NSFW) hesab olub-olmadığını müəyyənləşdir.
-    
-    İstifadəçi məlumatları:
-- Ad Soyad: {full_name}
-- İstifadəçi adı: @{username if username else 'Yoxdur'}
-- Haqqında (Bio): {bio if bio else 'Yoxdur'}
-    
-    Bloklanma səbəbləri:
-1. Profil şəkli +18, çılpaq, erotik və ya pornoqrafikdirsə.
-2. Adında, bio-sunda və ya şəkildə qumar, kazino, kripto dələduzluğu, eskort, tanışlıq saytları və ya spam linklər varsa.
-3. Açıq-aşkar saxta bot profilidirsə.
-    
-    Normal azərbaycanlı, türk, rus və ya ingilis istifadəçiləri bloklama.
+async def analyze_profile_photo_with_ai(photo_bytes: bytes | None) -> tuple[bool, str]:
+    """İstifadəçinin yalnız profil şəklini analiz edir (+18, çılpaq, erotik, qumar/reklam baneri)."""
+    if not photo_bytes:
+        return False, ""
+
+    prompt = """
+    Sən Telegram qrupu üçün təhlükəsizlik moderatorusan. Yeni qoşulan istifadəçinin YALNIZ bu profil şəklini analiz et.
+
+    Bloklanma səbəbləri (yalnız şəkildə bunlar varsa is_spam: true et):
+    1. Profil şəkli +18, çılpaq, erotik, pornoqrafik və ya açıq-saçıq cinsi məzmunludursa.
+    2. Şəklin üzərində qumar, kazino, kripto dələduzluğu, eskort və ya reklam linki/yazısı varsa.
+
+    Normal insan fotoları, təbiət, anime, maşın, heyvan, logo və ya adi şəkilləri QƏTİYYƏN bloklama (is_spam: false).
     Cavabı YALNIZ bu JSON formatında qaytar:
-    {{"is_spam": true və ya false, "reason": "qısa səbəb (Azərbaycan dilində)"}}
+    {"is_spam": true və ya false, "reason": "qısa səbəb (Azərbaycan dilində)"}
     """
-    contents = [prompt]
-    if photo_bytes:
-        try:
-            contents.append(Image.open(io.BytesIO(photo_bytes)))
-        except Exception:
-            pass
-
     try:
-        response = await asyncio.to_thread(ai_model.generate_content, contents)
+        img = Image.open(io.BytesIO(photo_bytes))
+        response = await asyncio.to_thread(ai_model.generate_content, [prompt, img])
         raw_text = response.text.strip().replace("```json", "").replace("```", "").strip()
         result = json.loads(raw_text)
-        return result.get("is_spam", False), result.get("reason", "AI tərəfindən şübhəli hesab edildi")
+        return result.get("is_spam", False), result.get("reason", "Uyğunsuz profil şəkli (+18 / Spam)")
     except Exception as e:
-        logging.error(f"AI analiz xətası: {e}")
+        logging.error(f"Profil şəkli AI analiz xətası: {e}")
         return False, ""
 
 async def analyze_message_with_ai(text: str) -> tuple[bool, str]:
@@ -549,7 +530,32 @@ async def auto_ban_user(chat_id: int, user: types.User, reason: str, target_mess
     except Exception as e:
         logging.error(f"Avtomatik ban xətası: {e}")
 
-# ================= QUIZ, YARIŞMA VƏ ADMIN ƏMRLƏRİ =================
+# ================= HELP, QUIZ, YARIŞMA VƏ ADMIN ƏMRLƏRİ =================
+
+@dp.message(Command("help"))
+async def cmd_help(message: types.Message):
+    """Botun bütün komandalarını və istifadə qaydalarını göstərir."""
+    help_text = (
+        "🤖 <b>CODEQRAFİ GUARD & PYTHON BOT KOMANDALARI</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🐍 <b>Python Yarışma (Quiz):</b>\n"
+        "• <code>/quiz</code> — Yeni Python sualı yaradır və pinləyir <i>(Admin)</i>\n"
+        "• <code>/quiz-continue</code> — Növbəti suala keçir və köhnəni silir <i>(Admin)</i>\n"
+        "• <code>/quiz-stop</code> — Yarışmanı bitirir və qalibləri elan edir <i>(Admin)</i>\n"
+        "• <code>/lider</code> və ya <code>/top</code> — Canlı yarışma xal cədvəlini göstərir\n\n"
+        "🛡 <b>Moderasiya (Admin):</b>\n"
+        "• <code>/ban</code> — İstifadəçini qrupdan bloklayır <i>(Reply və ya ID/@username)</i>\n"
+        "• <code>/unban</code> — İstifadəçinin blokunu açır <i>(Reply və ya ID/@username)</i>\n"
+        "• <code>/mute [dəq]</code> — İstifadəçini susdurur <i>(Məs: /mute 10)</i>\n"
+        "• <code>/unmute</code> — Susdurulmuş istifadəçinin səsini açır\n"
+        "• <code>/sil [say]</code> — Mesajları silir <i>(Məs: /sil 50 və ya Reply + /sil)</i>\n"
+        "• <code>/setwelcome</code> — Xoşgəldin mesajlarının düşəcəyi bölməni seçir\n\n"
+        "ℹ️ <b>Ümumi:</b>\n"
+        "• <code>/id</code> — Öz ID-nizi və ya Reply etdiyiniz şəxsin ID-sini göstərir\n"
+        "• <code>/help</code> — Bu məlumat menyusunu açır"
+    )
+    sent = await message.reply(help_text, parse_mode="HTML")
+    track_message(sent)
 
 @dp.message(Command("quiz"), F.chat.type.in_({"group", "supergroup"}))
 async def cmd_quiz(message: types.Message):
@@ -1073,7 +1079,7 @@ async def cmd_unmute(message: types.Message):
         sent = await message.reply(f"❌ Unmute etmək alınmadı: {e}")
         track_message(sent)
 
-# ================= AVTOMATİK AI, SPAM MÜDAFİƏSİ, QUIZ CAVABI VƏ XOŞGƏLDİN =================
+# ================= AVTOMATİK AI (PROFİL ŞƏKLİ), LINK MÜDAFİƏSİ, QUIZ CAVABI VƏ XOŞGƏLDİN =================
 
 async def process_new_member(chat_id: int, user: types.User, join_message: types.Message | None = None):
     cache_user(user)
@@ -1086,20 +1092,9 @@ async def process_new_member(chat_id: int, user: types.User, join_message: types
         await send_welcome_and_auto_delete(chat_id, user, fallback_thread)
         return
 
-    full_name = user.full_name or ""
-    if has_forbidden_script(full_name):
-        await auto_ban_user(chat_id, user, "Qadağan olunmuş əlifba (Ərəb/Çin)", join_message)
-        return
-
-    bio = ""
+    # Yalnız istifadəçinin profil şəklini yükləyib AI ilə yoxlayırıq (ad və bio yoxlanılmır)
     photo_bytes = None
     try:
-        full_chat = await bot.get_chat(user.id)
-        bio = full_chat.bio or ""
-        if has_forbidden_script(bio):
-            await auto_ban_user(chat_id, user, "Bio məlumatında qadağan olunmuş simvollar", join_message)
-            return
-
         photos = await bot.get_user_profile_photos(user.id, limit=1)
         if photos.total_count > 0:
             file_id = photos.photos[0][-1].file_id
@@ -1109,7 +1104,7 @@ async def process_new_member(chat_id: int, user: types.User, join_message: types
     except Exception:
         pass
 
-    is_spam, ai_reason = await analyze_user_with_ai(full_name, user.username, bio, photo_bytes)
+    is_spam, ai_reason = await analyze_profile_photo_with_ai(photo_bytes)
     if is_spam:
         await auto_ban_user(chat_id, user, ai_reason, join_message)
     else:
@@ -1145,9 +1140,6 @@ async def handle_group_messages(message: types.Message):
 
         if quiz_info and text.strip():
             if not await is_message_from_admin(message):
-                if has_forbidden_script(text):
-                    await auto_ban_user(message.chat.id, message.from_user, "Mesajda qadağan olunmuş əlifba", message)
-                    return
                 if has_link(message):
                     await auto_ban_user(message.chat.id, message.from_user, "İcazəsiz link / reklam paylaşımı", message)
                     return
@@ -1232,14 +1224,10 @@ async def handle_group_messages(message: types.Message):
             quiz_info["related_msg_ids"].append(reply_msg.message_id)
             return
 
-    # 2. STANDART GUARD (SPAM VƏ LİNK) YOXLANIŞI
+    # 2. STANDART GUARD (YALNIZ LİNK VƏ REKLAM YOXLANIŞI)
     if await is_message_from_admin(message):
         return
     if not message.from_user or message.from_user.is_bot:
-        return
-
-    if has_forbidden_script(text):
-        await auto_ban_user(message.chat.id, message.from_user, "Mesajda qadağan olunmuş əlifba", message)
         return
 
     if has_link(message):
