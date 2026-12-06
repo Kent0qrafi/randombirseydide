@@ -9,6 +9,7 @@ import html
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
+from aiohttp import web
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command, ChatMemberUpdatedFilter, IS_NOT_MEMBER, IS_MEMBER
 from aiogram.types import ChatMemberUpdated, ChatPermissions
@@ -16,7 +17,7 @@ from aiogram.enums import ChatMemberStatus
 import google.generativeai as genai
 from PIL import Image
 
-# .env faylından dəyişənləri yükləyirik
+# .env faylından dəyişənləri yükləyirik (lokal test üçün)
 load_dotenv()
 
 # ================= AYARLAR =================
@@ -24,7 +25,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
-    raise ValueError("XƏTA: .env faylında TELEGRAM_BOT_TOKEN və ya GEMINI_API_KEY tapılmadı!")
+    raise ValueError("XƏTA: TELEGRAM_BOT_TOKEN və ya GEMINI_API_KEY təyin edilməyib!")
 
 _welcome_id_raw = os.getenv("WELCOME_THREAD_ID", "").strip()
 WELCOME_THREAD_ID: int | None = int(_welcome_id_raw) if _welcome_id_raw.isdigit() else None
@@ -1254,8 +1255,24 @@ async def handle_group_messages(message: types.Message):
         if is_spam:
             await auto_ban_user(message.chat.id, message.from_user, ai_reason, message)
 
+# ================= UPTIMEROBOT ÜÇÜN WEB SERVER =================
+
+async def health_check(request):
+    return web.Response(text="Codeqrafi Guard Bot 7/24 aktivdir!")
+
+async def start_dummy_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logging.info(f"🌐 Health-check server {port} portunda işə düşdü.")
+
 async def main():
     print("🛡 Codeqrafi Guard & Python Yarışma Botu aktivdir...")
+    await start_dummy_server()
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot, allowed_updates=["message", "chat_member"])
 
